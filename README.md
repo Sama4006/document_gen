@@ -1,26 +1,27 @@
 # DocGen: Word templates + LLM + RAG
 
 Generate Word documents with an LLM that is grounded in your own source
-material. A FastAPI backend handles retrieval (ChromaDB), generation (OpenAI)
+material. A FastAPI backend handles retrieval (ChromaDB locally, Upstash
+Vector on Vercel), generation (Gemini, OpenAI or any OpenAI-compatible API)
 and `.docx` template filling; a Word add-in puts it all in a task pane.
 
 ```
 Word add-in (task pane)  ──►  FastAPI backend
-                               ├─ RAG service      chunk → embed → ChromaDB
-                               ├─ LLM service      OpenAI chat + embeddings
+                               ├─ RAG service      chunk → embed → ChromaDB / Upstash
+                               ├─ LLM service      chat + embeddings, model fallback
                                └─ Template engine  {{PLACEHOLDER}} → .docx
 ```
 
 ## Quick start
 
-Requires Python 3.10+ and an OpenAI API key.
+Requires Python 3.10+ and an API key from Google Gemini or OpenAI.
 
 ```bash
 python3 -m venv venv
 source venv/bin/activate            # Windows: venv\Scripts\activate
 pip install -r backend/requirements.txt
 
-cp .env.example .env                # then put your key in OPENAI_API_KEY
+cp .env.example .env                # then add your key (see "Choosing a model provider")
 python run.py                       # or, on a Mac, double-click start_server.command
 ```
 
@@ -36,8 +37,9 @@ Seven example templates are in `templates/`. Regenerate them with
 ## How it works
 
 1. **Knowledge base.** Text, `.txt`, `.md`, `.docx` or `.pdf` files are split
-   into overlapping passages, embedded with the OpenAI embedding model and
-   stored in a local ChromaDB collection (`./chroma_data`).
+   into overlapping passages, embedded with the configured embedding model
+   and stored in a local ChromaDB collection (`./chroma_data`), or in Upstash
+   Vector when it is configured.
 2. **Generation.** A prompt is embedded, the closest passages are retrieved
    and passed to the chat model as context.
 3. **Templates.** Any `.docx` containing `{{PLACEHOLDER}}` tokens is a
@@ -46,12 +48,56 @@ Seven example templates are in `templates/`. Regenerate them with
    text around (and of) each token. Tokens in tables, text boxes, headers and
    footers are handled, as are tokens Word has split across runs.
 
+## Choosing a model provider
+
+The backend talks to the model through the OpenAI SDK, so any provider with an
+OpenAI-compatible API works. The setting names keep the `OPENAI_` prefix
+whichever provider you use.
+
+**Google Gemini** (via Gemini's
+[OpenAI-compatible endpoint](https://ai.google.dev/gemini-api/docs/openai)).
+Get a key from [Google AI Studio](https://aistudio.google.com/apikey), then
+in `.env`:
+
+```bash
+OPENAI_API_KEY=your-gemini-key
+OPENAI_BASE_URL=https://generativelanguage.googleapis.com/v1beta/openai/
+OPENAI_MODEL=gemini-3.8-flash
+OPENAI_FALLBACK_MODELS=gemini-3.1-flash-lite,gemini-flash-latest
+OPENAI_EMBEDDING_MODEL=gemini-embedding-001
+MAX_OUTPUT_TOKENS=8000
+```
+
+**OpenAI.** Leave `OPENAI_BASE_URL` unset and use an OpenAI key and models
+(`OPENAI_MODEL=gpt-5.6-terra`, `OPENAI_EMBEDDING_MODEL=text-embedding-3-small`).
+
+`GET /models` lists the model names your key can use, and
+`GET /status?check_llm=true` makes one test call. The embedding model decides
+the vectors stored in the knowledge base, so if you switch provider or
+embedding model, reset the knowledge base and ingest your documents again.
+
+### Model fallback
+
+`OPENAI_FALLBACK_MODELS` is a comma-separated list of chat models to try, in
+order, after `OPENAI_MODEL`. The next model is tried when the current one:
+
+- is unknown or not available to your key (404),
+- is rate-limited or out of quota (429),
+- is overloaded or failing on the provider's side (5xx),
+- times out (`OPENAI_TIMEOUT`, default 60 s) or cannot be reached.
+
+Any other error (a bad request, an invalid key) is reported straight away.
+If every model fails, the API returns "All configured models failed" with
+each model and the reason it failed. Fallback applies to chat models only;
+the embedding model has no fallback.
+
 ## API
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET | `/health` | Liveness; reports a missing API key. No OpenAI call. |
-| GET | `/status` | Counts and config. `?check_llm=true` tests the OpenAI key. |
+| GET | `/health` | Liveness; reports a missing API key. No model call. |
+| GET | `/status` | Counts and config. `?check_llm=true` tests the API key. |
+| GET | `/models` | Model names available to your API key |
 | POST | `/ingest-document` | Add raw text to the knowledge base |
 | POST | `/ingest-document-file` | Add a `.txt` / `.md` / `.docx` / `.pdf` file (multipart) |
 | GET | `/documents` | List ingested documents |
@@ -128,9 +174,11 @@ between requests, so the knowledge base lives in **Upstash Vector** there
 (free tier available), and generated documents are returned directly in the
 API response.
 
-1. **Import the repository** in Vercel (Add New → Project → pick this repo).
-   `pyproject.toml` and `vercel.json` already configure it; no build settings
-   need changing.
+1. **Import the repository** in Vercel (Add New → Project → pick this repo)
+   and deploy the `main` branch. (The Vercel support was developed on the
+   `vercel-deploy` branch and is merged into `main`.) `pyproject.toml` and
+   `vercel.json` already configure it; no build settings need changing. Each
+   request may run for up to 300 seconds (`maxDuration` in `vercel.json`).
 2. **Add Upstash Vector**: in the Vercel project open *Storage* (or the
    Marketplace), add **Upstash → Vector**, and create an index with
    **dimension 1536** and metric **COSINE**. Connecting it to the project
@@ -173,18 +221,21 @@ All settings live in `.env` (see `.env.example`).
 
 | Variable | Default | Notes |
 |---|---|---|
-| `OPENAI_API_KEY` | none | Required for generation and ingestion |
-| `OPENAI_MODEL` | `gpt-5.6-terra` | Any chat-completions model |
+| `OPENAI_API_KEY` | none | Gemini or OpenAI key. Required for generation and ingestion |
+| `OPENAI_BASE_URL` | none | Set to Gemini's endpoint, or another OpenAI-compatible API. Unset means OpenAI |
+| `OPENAI_MODEL` | `gpt-5.6-terra` | Main chat model |
+| `OPENAI_FALLBACK_MODELS` | none | Comma-separated chat models tried in order when the main one fails (see "Model fallback") |
+| `OPENAI_TIMEOUT` | `60` | Seconds to wait for one API response before moving to the next model |
 | `OPENAI_EMBEDDING_MODEL` | `text-embedding-3-small` | Changing it later requires re-ingesting |
-| `OPENAI_BASE_URL` | none | Other OpenAI-compatible endpoints |
+| `OPENAI_TEMPERATURE` | model default | |
+| `MAX_OUTPUT_TOKENS` | `2000` | Raise it (e.g. `8000`) for long documents |
 | `API_KEY` | none | If set, clients must send `X-API-Key` |
 | `CORS_ORIGINS` | `*` | Restrict in production |
+| `MAX_UPLOAD_MB` | `20` | Largest file accepted for ingestion or templates |
 | `CHUNK_SIZE` / `CHUNK_OVERLAP` | `1200` / `200` | Characters per passage |
 | `TEMPLATES_DIR` / `OUTPUT_DIR` | `./templates` / `./output` | |
 | `CHROMA_DB_PATH` | `./chroma_data` | Delete the folder to reset the knowledge base |
-| `UPSTASH_VECTOR_REST_URL` / `_TOKEN` | none | If set, the knowledge base is stored in Upstash Vector instead of ChromaDB |
-| `OPENAI_FALLBACK_MODELS` | none | Models tried in order when the main one is busy or unavailable |
-| `OPENAI_TIMEOUT` | `60` | Seconds to wait for one API response |
+| `UPSTASH_VECTOR_REST_URL` / `_TOKEN` | none | If set, the knowledge base is stored in Upstash Vector instead of ChromaDB (required on Vercel) |
 
 ## Tests
 
@@ -193,7 +244,8 @@ pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-The tests replace OpenAI with fakes, so they need no key and no network.
+The tests replace the model API and Upstash with fakes, so they need no key
+and no network.
 
 ## Docker
 
@@ -211,21 +263,27 @@ backend/
   config.py                Settings from .env
   models/schemas.py        Request/response models
   services/
-    llm_service.py         OpenAI chat + embeddings
-    rag_service.py         Chunking, ChromaDB storage, retrieval
+    llm_service.py         Chat (with model fallback) + embeddings
+    rag_service.py         Chunking, ChromaDB / Upstash storage, retrieval
     document_loader.py     Text extraction (.txt/.md/.docx/.pdf)
     template_engine.py     Placeholder search and replacement
 frontend/word-plugin/      Task pane (HTML/CSS/JS), manifest, icons
 templates/                 Example .docx templates
 tests/                     pytest suite
-run.py                     Starts the server (HTTPS if certificates exist)
+run.py                     Starts the server (HTTPS if certificates exist; RELOAD=1 to auto-restart)
+start_server.command       Mac double-click launcher
+vercel.json, pyproject.toml  Vercel deployment config
 ```
 
 ## Troubleshooting
 
 - **"OPENAI_API_KEY is not set"**: add the key to `.env` and restart.
-- **"OpenAI error: …model…"**: your key cannot use `OPENAI_MODEL`; set a
-  model that it can.
+- **"The model '…' is not available for this API key"**: set `OPENAI_MODEL`
+  (or `OPENAI_EMBEDDING_MODEL`) to a name from `GET /models`. With Gemini,
+  check that `OPENAI_BASE_URL` is set; without it, requests go to OpenAI.
+- **"All configured models failed"**: every model in `OPENAI_MODEL` and
+  `OPENAI_FALLBACK_MODELS` was busy, rate-limited or out of quota. Wait and
+  retry, or add another fallback model.
 - **Add-in pane is blank in Word**: the server is not on HTTPS, or the
   certificate is not trusted. Re-run `npx office-addin-dev-certs install`.
 - **Scanned PDF gives "No text could be extracted"**: it has no text layer;
